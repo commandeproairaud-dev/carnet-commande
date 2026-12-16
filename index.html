@@ -208,6 +208,15 @@
 
   .import-box { background: var(--flour); border: 1px dashed var(--wheat); border-radius: var(--radius); padding: 14px 16px; margin-bottom: 18px; font-size: 13px; display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
 
+  .split-prod { margin-top: 3px; }
+  .split-col { max-width: 240px; margin: 2px 0 4px 2px; padding-left: 8px; border-left: 2px solid var(--wheat); font-size: 12.5px; line-height: 1.45; }
+  .split-other { margin-top: 7px; padding-top: 5px; border-top: 1px dashed var(--border); }
+  .split-tag { display: block; font-size: 10px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--wheat-dark, #a8741a); margin-bottom: 1px; }
+  .split-row { display: flex; justify-content: space-between; gap: 16px; padding: 2px 0; border-bottom: 1px solid rgba(120,90,50,.22); }
+  .split-row:last-child { border-bottom: none; }
+  #printArea .split-row { border-bottom-color: #bbb; }
+  .split-col b { text-align: right; font-variant-numeric: tabular-nums; }
+  #printArea .split-col { max-width: 260px; font-size: 12.5px; border-left-color: #999; }
   .toast {
     position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%) translateY(10px);
     background: var(--crust); color: var(--flour); padding: 11px 18px; border-radius: 8px;
@@ -278,7 +287,7 @@
   let currentTab = 'commandes';
   let searchQuery = '';
   let editingOrderId = null;
-  let draft = { clientId: null, clientName: '', items: [], deliveryDate: '', notes: '' };
+  let draft = { clientId: null, clientName: '', items: [], splits: [], deliveryDate: '', notes: '' };
   let clientQuery = '';
   let mobileFormOpen = false;
   let draftDates = [];          // jours choisis pour une commande multi-jours
@@ -351,7 +360,7 @@
   }
   function saveProdSettings(){
     catCache = null;
-    if(db){ return db.collection('settings').doc('products').set(JSON.parse(JSON.stringify(prodSettings))); }
+    if(db){ return db.collection('settings').doc('products').set(JSON.parse(JSON.stringify(prodSettings))).catch(() => {}); }
     return Promise.resolve();
   }
   // enregistre dans le catalogue officiel les noms qui n'y sont pas encore
@@ -382,7 +391,63 @@
     o[flag] = on;   // retour visuel immédiat
     await saveOrder(upd, o, (flag==='ready' ? 'Prête à livrer' : 'Facturé') + (on ? ' : coché' : ' : décoché'));
   }
-  function orderItemsSummary(o){ return (o.items||[]).map(it => `${it.qty}×${it.name}`).join(', ') || 'aucun article'; }
+  // répartition par restaurant : {name, lines:[{name,qty}]} (ancien format : {name, qty} + splitProduct)
+  function normSplits(o){
+    return (o.splits || []).map(x => x.lines
+      ? { name:x.name, lines:x.lines.map(l => ({ name:l.name, qty:l.qty })) }
+      : { name:x.name, lines:[{ name:o.splitProduct || 'Petit pain', qty:x.qty }] });
+  }
+  function splitAgg(sp){
+    const agg = {}, order = [];
+    sp.forEach(x => x.lines.forEach(l => {
+      const c = canonProduct(l.name); if(!c.key) return;
+      if(!agg[c.key]){ agg[c.key] = { name:c.name, qty:0, sites:[] }; order.push(c.key); }
+      agg[c.key].qty += Number(l.qty)||0; agg[c.key].sites.push({ name:x.name, qty:Number(l.qty)||0 });
+    }));
+    return { agg, order };
+  }
+  function regularItems(o){
+    const { agg } = splitAgg(normSplits(o));
+    return (o.items||[]).map(it => { const a = agg[canonProduct(it.name).key]; return { name:it.name, qty:(Number(it.qty)||0) - (a ? a.qty : 0) }; }).filter(it => it.qty > 0);
+  }
+  function draftItemsOf(o){ return normSplits(o).length ? regularItems(o) : (o.items||[]).map(it => ({ ...it })); }
+  // lignes d'une commande ; avec répartition, chaque produit détaille ses restaurants
+  function itemsLines(o, sep, multi){
+    sep = sep || '×';
+    const sp = normSplits(o);
+    if(!sp.length) return (o.items||[]).map(it => `${it.qty}${sep}${canonProduct(it.name).name}`);
+    const { agg, order } = splitAgg(sp), out = [];
+    order.forEach(k => {
+      const a = agg[k];
+      if(multi){ out.push(`${a.qty}${sep}${a.name}`); a.sites.forEach(x => out.push(`   ↳ ${x.name} : ${x.qty}`)); }
+      else out.push(`${a.qty}${sep}${a.name} (${a.sites.map(x => `${x.name} ${x.qty}`).join(' · ')})`);
+    });
+    const reg = regularItems(o);
+    if(multi && reg.length) out.push('Sans restaurant :');
+    reg.forEach(it => out.push(`${it.qty}${sep}${canonProduct(it.name).name}`));
+    return out;
+  }
+  // même contenu en HTML : avec répartition, un restaurant par ligne (en colonne) sous chaque article
+  function itemsHtml(o, sep, join){
+    const sp = normSplits(o);
+    if(!sp.length) return escapeHtml(itemsText(o, sep, join));
+    sep = sep || '×';
+    const { agg, order } = splitAgg(sp);
+    let h = order.map(k => {
+      const a = agg[k];
+      return `<div class="split-prod"><strong>${a.qty}${escapeHtml(sep)}${escapeHtml(a.name)}</strong>
+        <div class="split-col">${a.sites.map(x => `<div class="split-row"><span>${escapeHtml(x.name)}</span><b>${x.qty}</b></div>`).join('')}</div></div>`;
+    }).join('');
+    const reg = regularItems(o);
+    if(reg.length) h += `<div class="split-prod split-other"><span class="split-tag">Sans restaurant</span>${reg.map(it => `<div><strong>${escapeHtml(`${it.qty}${sep}${canonProduct(it.name).name}`)}</strong></div>`).join('')}</div>`;
+    return h;
+  }
+  function itemsText(o, sep, join){ return itemsLines(o, sep, false).join(join || ', '); }
+  function splitClient(){
+    const c = clients.find(x => x.id === draft.clientId);
+    return c && c.splitSites === true ? c : null;
+  }
+  function orderItemsSummary(o){ return itemsText(o, '×') || 'aucun article'; }
   function fmtDate(d){
     if(!d) return 'Sans date';
     const dt = new Date(d + 'T00:00:00');
@@ -524,7 +589,8 @@
   function orderSnapshot(o){
     return { id:o.id, clientId:o.clientId, clientName:o.clientName,
       items:(o.items||[]).map(it => ({ name:it.name, qty:it.qty })),
-      deliveryDate:o.deliveryDate||'', notes:o.notes||'', createdAt:o.createdAt||0, createdBy:o.createdBy||'' };
+      deliveryDate:o.deliveryDate||'', notes:o.notes||'', createdAt:o.createdAt||0, createdBy:o.createdBy||'',
+      ...(o.splits && o.splits.length ? { splits:JSON.parse(JSON.stringify(o.splits)), ...(o.splitProduct ? { splitProduct:o.splitProduct } : {}) } : {}) };
   }
   async function saveClient(c){
     const isNew = !c.id;
@@ -945,6 +1011,80 @@
     return c && c.products ? uniqueProducts(c.products) : [];
   }
 
+  function splitSites(c){ return (c && c.sites) ? c.sites : []; }
+  function splitTotalsHtml(){
+    const { agg, order } = splitAgg((draft.splits||[]).map(x => ({ name:x.name, lines:(x.lines||[]).filter(l => (l.name||'').trim()) })));
+    const tot = {}, keys = [];
+    order.forEach(k => { tot[k] = { name:agg[k].name, qty:agg[k].qty }; keys.push(k); });
+    (draft.items||[]).forEach(it => { const c = canonProduct(it.name); if(!c.key) return; if(!tot[c.key]){ tot[c.key] = { name:c.name, qty:0 }; keys.push(c.key); } tot[c.key].qty += Number(it.qty)||0; });
+    const rows = keys.map(k => tot[k]).filter(r => r.qty > 0);
+    const grand = rows.reduce((a,r) => a + r.qty, 0);
+    if(!rows.length) return '<div class="hint" style="margin:0;">Renseigne les quantités pour voir le total.</div>';
+    return rows.map(r => `<div style="display:flex;justify-content:space-between;gap:10px;padding:2px 0;"><span>${escapeHtml(r.name)}</span><strong>${r.qty}</strong></div>`).join('')
+      + (rows.length > 1 ? `<div style="display:flex;justify-content:space-between;border-top:1px solid rgba(255,255,255,.35);margin-top:4px;padding-top:4px;font-size:15px;"><span>TOTAL</span><strong>${grand}</strong></div>` : '');
+  }
+  // lit un tableau copié depuis Excel / Google Sheets : 1re colonne = restaurant, autres colonnes = articles
+  function parseSplitTable(text, defProd){
+    const num = v => { const t = String(v||'').replace(/[\s\u00a0]/g,'').replace(',', '.'); return /^-?\d+(\.\d+)?$/.test(t) ? Number(t) : null; };
+    const rows = String(text||'').replace(/\r/g,'').split('\n').map(l => l.split(l.includes('\t') ? '\t' : (l.includes(';') ? ';' : /\s{2,}/)).map(c => c.trim())).filter(r => r.some(c => c));
+    if(!rows.length) return null;
+    let heads = null, start = 0;
+    const first = rows[0];
+    if(first.length > 1 && first.slice(1).some(c => c && num(c) === null)){ heads = first.slice(1).map(h => h ? canonProduct(h).name : ''); start = 1; }
+    if(!heads){ const w = Math.max(...rows.map(r => r.length)) - 1; heads = Array.from({length: Math.max(w,1)}, () => defProd); }
+    const out = [], check = {}; let totalRow = null;
+    rows.slice(start).forEach(r => {
+      const name = capFirst(r[0] || '');
+      if(/^total/i.test(name)){ totalRow = r.slice(1).map(num); return; }
+      if(!name) return;
+      const lines = [];
+      heads.forEach((h, i) => { const q = num(r[i+1]); if(h && q !== null && q > 0) lines.push({ name:h, qty:q }); });
+      if(lines.length) out.push({ name, lines });
+    });
+    const sums = {}; out.forEach(x => x.lines.forEach(l => { sums[l.name] = (sums[l.name]||0) + l.qty; }));
+    const warn = [];
+    if(totalRow) heads.forEach((h, i) => { if(h && totalRow[i] != null && sums[h] != null && totalRow[i] !== sums[h]) warn.push(`${h} : ton tableau indique ${totalRow[i]}, l'appli calcule ${sums[h]}`); });
+    return { splits: out, warn, heads: heads.filter(Boolean) };
+  }
+  function splitCardSub(x){ const t = (x.lines||[]).reduce((a,l) => a + (Number(l.qty)||0), 0); return t ? t : ''; }
+  function splitCardsHtml(){
+    const sc = splitClient(); if(!sc) return '';
+    draft.splits = draft.splits || [];
+    const sites = splitSites(sc);
+    return `
+      <label>Restaurants</label>
+      <div class="quick-add">
+        ${sites.length > 1 ? '<button type="button" class="other" id="addAllSites" style="font-weight:700;">＋ Tous les restaurants</button>' : ''}
+        ${sites.map(n => `<button type="button" class="site-add" data-s="${escapeHtml(n)}">+ ${escapeHtml(n)}</button>`).join('')}
+        <button type="button" class="other" id="addSite">+ Autre restaurant</button>
+        <button type="button" class="other" id="pasteTable" style="font-weight:700;">📋 Coller un tableau</button>
+      </div>
+      <datalist id="siteDL">${sites.map(n => `<option value="${escapeHtml(n)}">`).join('')}</datalist>
+      <div id="splitList" style="display:flex;flex-direction:column;gap:10px;margin-top:10px;">
+        ${draft.splits.map((x, idx) => `
+          <div class="split-card" data-idx="${idx}" style="border:1px solid var(--border);border-left:5px solid var(--wheat);border-radius:8px;padding:8px 8px 10px;background:var(--flour);">
+            <div style="display:flex;gap:6px;align-items:center;margin-bottom:6px;">
+              <input type="text" class="sp-name" list="siteDL" autocomplete="off" value="${escapeHtml(x.name)}" placeholder="Restaurant" style="flex:1;min-width:0;font-weight:700;">
+              <span class="hint sp-sub" style="margin:0;white-space:nowrap;">${splitCardSub(x) !== '' ? 'Sous-total ' + splitCardSub(x) : ''}</span>
+              <button type="button" class="sp-del" title="Retirer ce restaurant" style="background:none;border:none;color:var(--jam);font-size:16px;cursor:pointer;padding:0 2px;">✕</button>
+            </div>
+            <div class="items-list">
+              ${(x.lines||[]).map((l, li) => `
+                <div class="item-row sl-row" data-li="${li}">
+                  <input type="text" class="sl-name" list="prodDL" autocomplete="off" value="${escapeHtml(l.name)}" placeholder="Article">
+                  <input type="number" class="sl-qty" min="0" step="1" value="${l.qty}" placeholder="Qté">
+                  <button type="button" class="del sl-del">✕</button>
+                </div>`).join('')}
+            </div>
+            <button type="button" class="btn-ghost sl-add" style="font-size:12px;padding:3px 10px;margin-top:6px;">+ article</button>
+          </div>`).join('') || '<div class="hint">Aucun restaurant ajouté</div>'}
+      </div>
+      `;
+  }
+  function splitTotalsBoxHtml(){
+    return `
+      <div id="splitTotals" style="margin-top:12px;background:#4a3326;color:#fff;border-radius:9px;padding:10px 14px;font-size:14px;"><div style="font-size:11px;letter-spacing:.08em;text-transform:uppercase;opacity:.75;margin-bottom:4px;">Total de la commande</div><div id="splitTotalsBody">${splitTotalsHtml()}</div></div>`;
+  }
   function formHtml(){
     const prods = clientProducts();
     const editing = editingOrderId ? orders.find(o => o.id === editingOrderId) : null;
@@ -965,7 +1105,9 @@
           <div class="client-results" id="clientResults"></div>
         `}
       </div>
-      <label>Articles</label>
+      ${splitClient() ? splitCardsHtml() : ''}
+      <div>
+      <label>${splitClient() ? 'Autres articles (sans restaurant)' : 'Articles'}</label>
       <div class="quick-add" id="quickAdd">
         ${draft.clientId ? (
           prods.length
@@ -984,6 +1126,8 @@
           </div>
         `).join('') || '<div class="hint">Aucun article ajouté</div>'}
       </div>
+      </div>
+      ${splitClient() ? splitTotalsBoxHtml() : ''}
       <label>${multiDayOpen && canMultiDay() && !editingOrderId ? 'Jours de livraison' : 'Date de livraison souhaitée'}</label>
       ${multiDayOpen && canMultiDay() && !editingOrderId ? multiDayHtml() : `<input type="date" id="deliveryDate" value="${draft.deliveryDate}">`}
       ${canMultiDay() && !editingOrderId ? `<button type="button" class="btn-ghost" id="toggleMulti" style="margin-top:8px;font-size:12.5px;padding:5px 10px;">${multiDayOpen ? '− Une seule date' : '＋ Plusieurs jours'}</button>` : ''}
@@ -1067,6 +1211,74 @@
       const c = canonProduct(e.target.value);
       if(c.key){ e.target.value = c.name; draft.items[Number(row.dataset.idx)].name = c.name; }
     });
+    const sl = document.getElementById('splitList');
+    if(sl){
+      const sc = splitClient(), defProd = sc.splitProduct || 'Petit pain';
+      const newSplit = (n) => ({ name:n, lines:[{ name:defProd, qty:'' }] });
+      const upd = () => {
+        const tb = document.getElementById('splitTotalsBody'); if(tb) tb.innerHTML = splitTotalsHtml();
+        sl.querySelectorAll('.split-card').forEach(card => { const x = draft.splits[Number(card.dataset.idx)]; const el = card.querySelector('.sp-sub'); if(x && el){ const t = splitCardSub(x); el.textContent = t !== '' ? 'Sous-total ' + t : ''; } });
+      };
+      const il = document.getElementById('itemsList'); if(il) il.addEventListener('input', upd);
+      const ctx = (el) => { const card = el.closest('.split-card'); if(!card) return null; const x = draft.splits[Number(card.dataset.idx)]; const row = el.closest('.sl-row'); return { card, x, li: row ? Number(row.dataset.li) : -1 }; };
+      sl.addEventListener('input', e => {
+        const c = ctx(e.target); if(!c || !c.x) return;
+        if(e.target.classList.contains('sp-name')) c.x.name = e.target.value;
+        else if(c.li >= 0 && e.target.classList.contains('sl-name')) c.x.lines[c.li].name = e.target.value;
+        else if(c.li >= 0 && e.target.classList.contains('sl-qty')) c.x.lines[c.li].qty = e.target.value;
+        upd();
+      });
+      sl.addEventListener('change', e => {
+        const c = ctx(e.target); if(!c || !c.x) return;
+        if(e.target.classList.contains('sp-name')){
+          const k = clientKey(e.target.value), hit = splitSites(sc).find(n => clientKey(n) === k);
+          if(hit){ e.target.value = hit; c.x.name = hit; }
+        } else if(c.li >= 0 && e.target.classList.contains('sl-name')){
+          const cp = canonProduct(e.target.value);
+          if(cp.key){ e.target.value = cp.name; c.x.lines[c.li].name = cp.name; upd(); }
+        }
+      });
+      sl.addEventListener('click', e => {
+        const c = ctx(e.target); if(!c || !c.x) return;
+        const idx = Number(c.card.dataset.idx);
+        if(e.target.closest('.sp-del')){ draft.splits.splice(idx, 1); refreshForm(); return; }
+        if(e.target.closest('.sl-del')){ c.x.lines.splice(c.li, 1); refreshForm(); return; }
+        if(e.target.closest('.sl-add')){ c.x.lines.push({ name:'', qty:'' }); refreshForm(); const cards = document.querySelectorAll('.split-card'); const names = cards[idx] && cards[idx].querySelectorAll('.sl-name'); if(names && names.length) names[names.length-1].focus(); }
+      });
+      document.getElementById('pasteTable').addEventListener('click', () => {
+        let ta = null;
+        askChoice(`<p style="margin:0 0 6px;"><strong>Coller le tableau du client</strong></p>
+          <div class="hint" style="margin:0 0 8px;">Dans Excel : sélectionne les cellules (la ligne d'en-tête avec le nom des articles + les restaurants), copie, puis colle ici. Une ligne TOTAL est vérifiée et ignorée.</div>
+          <textarea id="pasteArea" rows="8" placeholder="libellé\tPP 50 g tradition\nLE CAP\t300\nB\t220…" style="width:100%;font-size:13px;"></textarea>`, [
+          { label:'Importer', cls:'btn-main', onClick: () => {
+            const r = parseSplitTable(ta.value, defProd);
+            if(!r || !r.splits.length){ toast("Je n'ai trouvé aucun restaurant avec une quantité dans ce texte."); return; }
+            const sites = splitSites(sc);
+            r.splits.forEach(x => {
+              const hit = sites.find(n => clientKey(n) === clientKey(x.name)); if(hit) x.name = hit;
+              const at = draft.splits.findIndex(y => clientKey(y.name) === clientKey(x.name));
+              if(at >= 0) draft.splits[at] = x; else draft.splits.push(x);
+            });
+            draft.splits = draft.splits.filter(y => !(y.name === '' && (y.lines||[]).every(l => !l.qty)));
+            refreshForm();
+            const tot = r.splits.reduce((a,x) => a + x.lines.reduce((b,l) => b + l.qty, 0), 0);
+            toast(`${r.splits.length} restaurant${r.splits.length>1?'s':''} importé${r.splits.length>1?'s':''} — total ${tot}` + (r.warn.length ? ' ⚠ vérifie : ' + r.warn.join(' ; ') : ' ✓'));
+          } }, { label:'Annuler' }]);
+        ta = document.getElementById('pasteArea'); ta.focus();
+      });
+      const focusQty = (idx) => { const cards = document.querySelectorAll('.split-card'); const q = cards[idx] && cards[idx].querySelector('.sl-qty'); if(q) q.focus(); };
+      document.getElementById('addSite').addEventListener('click', () => { draft.splits.push(newSplit('')); refreshForm(); const ns = document.querySelectorAll('.sp-name'); if(ns.length) ns[ns.length-1].focus(); });
+      const all = document.getElementById('addAllSites');
+      if(all) all.addEventListener('click', () => {
+        const have = new Set(draft.splits.map(x => clientKey(x.name)));
+        splitSites(sc).forEach(n => { if(!have.has(clientKey(n))) draft.splits.push(newSplit(n)); });
+        refreshForm(); focusQty(0);
+      });
+      document.querySelectorAll('.site-add').forEach(b => b.addEventListener('click', () => {
+        if(draft.splits.some(x => clientKey(x.name) === clientKey(b.dataset.s))){ toast('Ce restaurant est déjà dans la liste.'); return; }
+        draft.splits.push(newSplit(b.dataset.s)); refreshForm(); focusQty(draft.splits.length - 1);
+      }));
+    }
     const dd = document.getElementById('deliveryDate');
     if(dd) dd.addEventListener('input', e => draft.deliveryDate = e.target.value);
     const tm = document.getElementById('toggleMulti');
@@ -1159,24 +1371,57 @@
         ]));
     });
   }
-  function resetDraft(){ editingOrderId = null; draft = { clientId:null, clientName:'', items:[], deliveryDate:'', notes:'' }; clientQuery=''; draftDates = []; multiDayOpen = false; mdFrom = ''; mdTo = ''; }
+  function resetDraft(){ editingOrderId = null; draft = { clientId:null, clientName:'', items:[], splits:[], deliveryDate:'', notes:'' }; clientQuery=''; draftDates = []; multiDayOpen = false; mdFrom = ''; mdTo = ''; }
   function backupDraft(){ return { editingOrderId, draft: JSON.parse(JSON.stringify(draft)), draftDates: draftDates.slice(), multiDayOpen }; }
   function restoreDraft(b){ editingOrderId = b.editingOrderId; draft = b.draft; draftDates = b.draftDates; multiDayOpen = b.multiDayOpen; mobileFormOpen = true; renderCommandes(); }
   async function submitOrder(){
     if(Date.now() - lastCommitAt < 1500) return;   // anti double-clic
     if(!draft.clientId){ toast('Choisis ou crée un client pour cette commande.'); return; }
     const rawItems = draft.items.map(it => ({ name:(it.name||'').trim(), qty:Number(it.qty)||0 })).filter(it => it.name);
-    if(rawItems.length === 0){ toast('Ajoute au moins un article.'); return; }
+    const sc = splitClient();
+    const splits = [], spIdx = {};
+    if(sc){
+      for(const x of (draft.splits||[])){
+        const n = capFirst(x.name), lines = [], lIdx = {};
+        for(const l of (x.lines||[])){
+          const ln = capFirst(l.name), q = Number(l.qty)||0;
+          if(!ln && !q) continue;
+          if(!ln){ toast("Indique l'article pour " + (n || 'un restaurant') + '.'); return; }
+          if(q <= 0) continue;   // article sans quantité : ignoré
+          const cp = canonProduct(ln);
+          if(cp.key in lIdx) lines[lIdx[cp.key]].qty += q; else { lIdx[cp.key] = lines.length; lines.push({ name:cp.name, qty:q }); }
+        }
+        if(!lines.length) continue;   // restaurant sans quantité ce jour-là : ignoré
+        if(!n){ toast('Indique le nom du restaurant.'); return; }
+        const k = clientKey(n);
+        if(k in spIdx){ lines.forEach(l => { const t = splits[spIdx[k]].lines.find(y => canonProduct(y.name).key === canonProduct(l.name).key); if(t) t.qty += l.qty; else splits[spIdx[k]].lines.push(l); }); }
+        else { spIdx[k] = splits.length; splits.push({ name:n, lines }); }
+      }
+    }
+    if(rawItems.length === 0 && splits.length === 0){ toast('Ajoute au moins un article.'); return; }
     const items = [], itemIdx = {};
-    rawItems.forEach(it => {
-      const c = canonProduct(it.name);
-      if(c.key in itemIdx){ items[itemIdx[c.key]].qty += it.qty; }
-      else { itemIdx[c.key] = items.length; items.push({ name:c.name, qty:it.qty }); }
-    });
+    const addItem = (name, qty) => {
+      const c = canonProduct(name);
+      if(c.key in itemIdx){ items[itemIdx[c.key]].qty += qty; }
+      else { itemIdx[c.key] = items.length; items.push({ name:c.name, qty }); }
+    };
+    splits.forEach(x => x.lines.forEach(l => addItem(l.name, l.qty)));
+    rawItems.forEach(it => addItem(it.name, it.qty));
+    let splitInfo = {};
+    if(sc && splits.length){
+      splitInfo = { splits };
+      const known = new Set(splitSites(sc).map(clientKey)), fresh = splits.map(x => x.name).filter(n => !known.has(clientKey(n)));
+      if(fresh.length) saveClient(Object.assign({}, sc, { sites: splitSites(sc).concat(fresh) }));
+    }
     learnProducts(items.map(i => i.name));
     const prev = editingOrderId ? orders.find(o=>o.id===editingOrderId) : null;
     if(prev && draft.clientId !== prev.clientId){ toast("Le client d'une commande existante ne peut pas être changé."); return; }
 
+    if(!(canMultiDay() && multiDayOpen && !editingOrderId) && !draft.deliveryDate){
+      toast('Choisis une date de livraison avant d\'enregistrer.');
+      const dd0 = document.getElementById('deliveryDate'); if(dd0){ dd0.style.borderColor = '#c0392b'; dd0.focus(); dd0.scrollIntoView({ block:'center' }); }
+      return;
+    }
     // --- commande sur plusieurs jours (droit réservé) ---
     if(canMultiDay() && multiDayOpen && !editingOrderId){
       if(draftDates.length === 0){ toast('Ajoute au moins un jour.'); return; }
@@ -1187,7 +1432,7 @@
          <div class="hint" style="margin-top:4px;">Produits : ${escapeHtml(items.map(it => `${it.qty}×${it.name}`).join(', '))}</div>
          ${draft.notes.trim() ? `<div class="hint" style="margin-top:4px;">Note : ${escapeHtml(draft.notes.trim())}</div>` : ''}`,
         [
-          { label: n>1 ? `Créer les ${n} commandes` : 'Créer la commande', cls:'btn-main', onClick: () => commitMultiDay(items, dates) },
+          { label: n>1 ? `Créer les ${n} commandes` : 'Créer la commande', cls:'btn-main', onClick: () => commitMultiDay(items, dates, splitInfo) },
           { label:'Revenir au formulaire' }
         ]
       );
@@ -1203,6 +1448,7 @@
       updatedBy: currentEmployee ? currentEmployee.name : '',
       updatedAt: Date.now(),
     };
+    Object.assign(order, splitInfo);
     if(prev){ ['ready','readyBy','readyAt','invoiced','invoicedBy','invoicedAt'].forEach(k => { if(prev[k] !== undefined) order[k] = prev[k]; }); }
     if(!editingOrderId){ commitOrder(order, null); return; }
     if(!prev){ order.id = null; order.createdAt = Date.now(); order.createdBy = currentEmployee ? currentEmployee.name : ''; commitOrder(order, null); return; }
@@ -1233,7 +1479,7 @@
       toast("L'enregistrement a échoué : vérifie la connexion et réessaie.");
     }
   }
-  async function commitMultiDay(items, dates){
+  async function commitMultiDay(items, dates, splitInfo){
     lastCommitAt = Date.now();
     const now = Date.now(), who = currentEmployee ? currentEmployee.name : '';
     const list = dates.map((d, i) => ({
@@ -1241,6 +1487,7 @@
       items: items.map(it => ({ name: it.name, qty: it.qty })),
       deliveryDate: d, notes: draft.notes.trim(),
       createdAt: now + i, createdBy: who, updatedBy: who, updatedAt: now,
+      ...(splitInfo || {}),
     }));
     const backup = backupDraft();
     resetDraft(); mobileFormOpen = false; renderCommandes();
@@ -1288,7 +1535,7 @@
     holder.innerHTML = `<div class="modal">
       <h3>${escapeHtml(o.clientName)}</h3>
       <div class="hint" style="margin:-8px 0 10px;text-transform:capitalize;">${escapeHtml(fmtDate(o.deliveryDate))}</div>
-      <div style="font-size:14px;line-height:1.7;">${(o.items||[]).map(it => `${escapeHtml(String(it.qty))} × ${escapeHtml(it.name)}`).join('<br>')}</div>
+      <div style="font-size:14px;line-height:1.7;">${itemsLines(o,' × ',true).map(escapeHtml).join('<br>').replace(/ {3}/g,'&nbsp;&nbsp;&nbsp;')}</div>
       ${o.notes ? `<div style="margin-top:10px;font-style:italic;font-size:13px;">${escapeHtml(o.notes)}</div>` : ''}
       ${o.createdBy ? `<div class="hint" style="margin-top:12px;">saisie par ${escapeHtml(o.createdBy)}${o.updatedBy && o.updatedBy!==o.createdBy ? ' · modifiée par '+escapeHtml(o.updatedBy) : ''}</div>` : ''}
       <div class="modal-actions">
@@ -1308,19 +1555,19 @@
   function duplicateOrder(id){
     const o = orders.find(x => x.id === id); if(!o) return;
     resetDraft();
-    draft = { clientId:o.clientId, clientName:o.clientName, items:(o.items||[]).map(it=>({...it})), deliveryDate:'', notes:o.notes||'' };
+    draft = { clientId:o.clientId, clientName:o.clientName, items:draftItemsOf(o), splits:normSplits(o), deliveryDate:'', notes:o.notes||'' };
     multiDayOpen = true; currentTab = 'commandes'; mobileFormOpen = true; render();
     window.scrollTo({ top:0, behavior:'smooth' });
   }
   function openOrderForEdit(id){
     const o = orders.find(x => x.id === id);
     editingOrderId = o.id; draftDates = []; multiDayOpen = false;
-    draft = { clientId:o.clientId, clientName:o.clientName, items:o.items.map(it=>({...it})), deliveryDate:o.deliveryDate||'', notes:o.notes||'' };
+    draft = { clientId:o.clientId, clientName:o.clientName, items:draftItemsOf(o), splits:normSplits(o), deliveryDate:o.deliveryDate||'', notes:o.notes||'' };
     currentTab='commandes'; mobileFormOpen = true; render();
     window.scrollTo({top:0, behavior:'smooth'});
   }
   function orderCardHtml(o){
-    const summary = (o.items||[]).map(it => `${it.qty} × ${escapeHtml(it.name)}`).join(' · ');
+    const summary = itemsHtml(o,' × ',' · ');
     return `
       <div class="order-card">
         <div class="client-name">${escapeHtml(o.clientName)}</div>
@@ -1370,7 +1617,7 @@
                 <div class="cal-order ${o.ready ? 'is-ready' : ''} ${isTracked(o) && o.invoiced ? 'is-invoiced' : ''}" data-id="${o.id}" style="position:relative;">
                   <button class="cal-del" data-id="${o.id}" title="Supprimer" style="position:absolute;top:4px;right:5px;background:none;border:none;color:var(--jam);font-size:12px;cursor:pointer;padding:2px;line-height:1;">✕</button>
                   <div class="cn" style="padding-right:14px;">${escapeHtml(o.clientName)}</div>
-                  <div class="ci">${(o.items||[]).map(it=>`${it.qty}×${escapeHtml(canonProduct(it.name).name)}`).join(', ')}</div>
+                  <div class="ci">${itemsHtml(o)}</div>
                   ${o.notes ? `<div class="ci" style="font-style:italic;opacity:0.85;">${escapeHtml(o.notes)}</div>` : ''}
                   <div class="cal-flags">
                     <label class="cal-flag ${o.ready?'on':''}" title="${o.ready && o.readyBy ? 'Cochée par '+escapeHtml(o.readyBy) : ''}"><input type="checkbox" class="flag-cb" data-id="${o.id}" data-flag="ready" ${o.ready?'checked':''}> Prête à livrer</label>
@@ -1406,7 +1653,7 @@
           const cl = clients.find(c => c.id === o.clientId);
           return `<div style="padding:8px 0;border-bottom:1px solid var(--border);">
             <strong>${escapeHtml(o.clientName)}</strong>${cl && (cl.phone||cl.address) ? ` <span class="hint" style="display:inline;">— ${escapeHtml([cl.phone,cl.address].filter(Boolean).join(' · '))}</span>` : ''}
-            <div class="hint" style="margin-top:2px;">${(o.items||[]).map(it=>`${it.qty}×${escapeHtml(canonProduct(it.name).name)}`).join(', ')}</div>
+            <div class="hint" style="margin-top:2px;">${itemsHtml(o)}</div>
             ${o.notes ? `<div class="hint" style="font-style:italic;">${escapeHtml(o.notes)}</div>` : ''}
           </div>`;
         }).join('')}
@@ -1447,7 +1694,7 @@
         return `<div class="p-order">
           <div class="p-client">${escapeHtml(o.clientName)}</div>
           ${cl && (cl.phone||cl.address) ? `<div class="p-meta">${escapeHtml([cl.phone,cl.address].filter(Boolean).join(' · '))}</div>` : ''}
-          <div class="p-items">${(o.items||[]).map(it=>`${it.qty} × ${escapeHtml(canonProduct(it.name).name)}`).join(', ')}</div>
+          <div class="p-items">${itemsHtml(o,' × ')}</div>
           ${o.notes ? `<div class="p-notes">${escapeHtml(o.notes)}</div>` : ''}
         </div>`;
       }).join('')}
@@ -1608,6 +1855,16 @@
           <option value="yes" ${c.tracking===true?'selected':''}>Oui, pour ce client</option>
           <option value="no" ${c.tracking===false?'selected':''}>Non</option>
         </select>
+        <label style="display:flex;align-items:center;gap:8px;margin-top:14px;font-weight:600;">
+          <input type="checkbox" id="mSplit" style="width:auto;" ${c.splitSites===true?'checked':''}> Commande répartie par restaurant
+        </label>
+        <div id="mSplitBox" style="${c.splitSites===true?'':'display:none;'}">
+          <div class="hint" style="margin:4px 0 6px;">À la saisie, on indiquera pour chaque restaurant la quantité de ce produit.</div>
+          <label>Article proposé par défaut dans chaque restaurant</label>
+          <input type="text" id="mSplitProd" value="${escapeHtml(c.splitProduct||'Petit pain')}">
+          <label>Restaurants (un par ligne)</label>
+          <textarea id="mSites" placeholder="Un restaurant par ligne">${escapeHtml((c.sites||[]).join('\n'))}</textarea>
+        </div>
         <label>Produits habituels</label>
         <div class="product-tags" id="productTags"></div>
         <div class="add-product-row">
@@ -1642,13 +1899,20 @@
     document.getElementById('newProductName').addEventListener('keydown', e => { if(e.key==='Enter'){ e.preventDefault(); document.getElementById('addProductBtn').click(); } });
     document.getElementById('mCancel').addEventListener('click', closeModal);
     document.getElementById('modalBg').addEventListener('click', e => { if(e.target.id==='modalBg') closeModal(); });
-    document.getElementById('mSave').addEventListener('click', async () => {
+    document.getElementById('mSave').addEventListener('click', async (ev) => {
       const name = document.getElementById('mName').value.trim();
       if(!name){ toast('Le nom est obligatoire.'); return; }
-      await saveClient({ id: isNew ? null : id, name, phone: document.getElementById('mPhone').value.trim(), email: document.getElementById('mEmail').value.trim(), address: document.getElementById('mAddress').value.trim(), notes: document.getElementById('mNotes').value.trim(), tracking: ({yes:true,no:false})[document.getElementById('mTracking').value] ?? null, products: uniqueProducts(productList) });
-      learnProducts(productList);
-      closeModal(); renderClients();
+      const btn = ev.currentTarget; if(btn.disabled) return;
+      btn.disabled = true; btn.textContent = 'Enregistrement…';
+      let failed = false;
+      const pSave = saveClient({ id: isNew ? null : id, name, phone: document.getElementById('mPhone').value.trim(), email: document.getElementById('mEmail').value.trim(), address: document.getElementById('mAddress').value.trim(), notes: document.getElementById('mNotes').value.trim(), tracking: ({yes:true,no:false})[document.getElementById('mTracking').value] ?? null, splitSites: document.getElementById('mSplit').checked, splitProduct: (document.getElementById('mSplitProd').value.trim() || 'Petit pain'), sites: (function(){ const seen = {}, out = []; document.getElementById('mSites').value.split('\n').map(capFirst).forEach(n => { const k = clientKey(n); if(k && !seen[k]){ seen[k] = 1; out.push(n); } }); return out; })(), products: uniqueProducts(productList) });
+      pSave.catch(e => { failed = true; btn.disabled = false; btn.textContent = 'Enregistrer'; toast("L'enregistrement a échoué : " + ((e && e.message) || 'vérifie la connexion') ); });
+      await Promise.race([pSave.catch(() => {}), new Promise(r => setTimeout(r, 2500))]);   // connexion lente : on n'attend pas indéfiniment
+      if(failed) return;
+      try { learnProducts(productList); } catch(e) {}
+      closeModal(); renderClients(); toast('Client enregistré ✓');
     });
+    document.getElementById('mSplit').addEventListener('change', e => { document.getElementById('mSplitBox').style.display = e.target.checked ? '' : 'none'; });
     const mMerge = document.getElementById('mMerge');
     if(mMerge) mMerge.addEventListener('click', () => {
       const me = clients.find(x => x.id === id); if(!me) return;
